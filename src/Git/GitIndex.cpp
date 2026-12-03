@@ -471,6 +471,17 @@ int CGitHeadFileList::ReadHeadHashFromPackedRefs(const CString& gitdir, const st
 	// ref not found -> unborn branch
 	return 0;
 }
+
+static bool IsValidBranchName(const std::string_view ref)
+{
+	if (!ref.starts_with("refs/heads/"))
+		return false;
+
+	const std::string refString{ ref }; // we need a NUL-terminated string
+	int valid = 0;
+	return git_reference_name_is_valid(&valid, refString.data()) == 0 && valid;
+}
+
 int CGitHeadFileList::ReadHeadHash(const CString& gitdir)
 {
 	ATLASSERT(m_Gitdir.IsEmpty() && m_HeadFile.IsEmpty() && m_Head.IsEmpty());
@@ -502,18 +513,16 @@ int CGitHeadFileList::ReadHeadHash(const CString& gitdir)
 		return -1;
 
 	std::string_view svBuffer{ buffer.get(), size };
+	CStringUtils::TrimRight(svBuffer);
 
 	constexpr std::string_view refPrefix = "ref: ";
 	if (svBuffer.starts_with(refPrefix))
 	{
 		svBuffer.remove_prefix(refPrefix.size());
+		if (!IsValidBranchName(svBuffer))
+			return -1;
 
-		CStringUtils::TrimLeft(svBuffer);
-		CStringUtils::TrimRight(svBuffer);
-		CString ref = CUnicodeUtils::GetUnicode(svBuffer);
-		int start = 0;
-		ref = ref.Tokenize(L"\n", start);
-		m_HeadRefFile = g_AdminDirMap.GetAdminDir(gitdir) + ref;
+		m_HeadRefFile = g_AdminDirMap.GetAdminDir(gitdir) + CUnicodeUtils::GetUnicode(svBuffer);
 		m_HeadRefFile.Replace(L'/', L'\\');
 
 		CAutoFile href = OpenFile(m_HeadRefFile);
@@ -521,20 +530,24 @@ int CGitHeadFileList::ReadHeadHash(const CString& gitdir)
 		if (!href) // may be a reference in packed-refs file or unborn branch
 			return ReadHeadHashFromPackedRefs(gitdir, svBuffer);
 
-		char bufferHash[2 * GIT_HASH_SIZE];
+		char bufferHash[2 * GIT_HASH_SIZE + 32]; // read more chars than HASH so that we can detect whether we only read a partial hash/string
 		DWORD sizeHash = 0;
-		if (!::ReadFile(href, bufferHash, sizeof(bufferHash), &sizeHash, nullptr) || sizeHash != 2 * GIT_HASH_SIZE)
+		if (!::ReadFile(href, bufferHash, sizeof(bufferHash), &sizeHash, nullptr))
 			return -1;
 
-		m_Head = CGitHash::FromHexStr(std::string_view(bufferHash, sizeHash));
+		if (!ReadModifyTime(href, m_LastModifyTimeRef))
+			return -1;
 
-		return ReadModifyTime(href, m_LastModifyTimeRef) ? 0 : -1;
+		svBuffer = { bufferHash, sizeHash };
+		CStringUtils::TrimRight(svBuffer);
+
+		// fall-through
 	}
 
-	if (svBuffer.size() < 2 * GIT_HASH_SIZE)
+	bool isOK = false;
+	m_Head = CGitHash::FromHexStr(svBuffer, &isOK);
+	if (!isOK)
 		return -1;
-
-	m_Head = CGitHash::FromHexStr(svBuffer.substr(0, 2 * GIT_HASH_SIZE));
 
 	return 0;
 }
